@@ -4,6 +4,7 @@
 
 pub mod atlas;
 pub mod config;
+pub mod gpu;
 pub mod lrc;
 pub mod media;
 pub mod scene;

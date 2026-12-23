@@ -1,0 +1,8 @@
+{
+  "sky_lyrics.key.toggle": "Show / hide the lyrics",
+  "sky_lyrics.key.menu": "Open the Sky Lyrics settings",
+  "sky_lyrics.setting.shown": "Show lyrics",
+  "sky_lyrics.setting.shown.tooltip": "Every other setting is on the mod's own screen: press K in a world.",
+  "sky_lyrics.setting.online": "Look up lyrics online",
+  "sky_lyrics.setting.online.tooltip": "Sends the song's artist, title, album and length to lrclib.net. Off: only your own .lrc files and lyrics found before are used."
+}

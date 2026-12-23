@@ -1,7 +1,9 @@
 //! What is playing (MPRIS through `playerctl`) and its lyrics (your `.lrc`
-//! files, the cache, then LRCLIB), each on a background thread.
+//! files, the cache, then LRCLIB), each on a background thread. The threads
+//! never open a connection: [`Web`] hands their requests to the game.
 
 use crate::lrc::{self, Lyrics};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -167,8 +169,74 @@ pub struct Paths {
     pub cache: PathBuf,
 }
 
+/// An answer's status and body, or None when there was no answer.
+pub type Reply = Option<(u16, Vec<u8>)>;
+
+/// The way out to the network. The lookup thread asks and waits; the game's
+/// thread takes the questions, sends them through the game's own HTTP client
+/// and brings the answers back.
+#[derive(Default)]
+pub struct Web {
+    line: Mutex<Line>,
+}
+
+#[derive(Default)]
+struct Line {
+    last: u64,
+    asked: Vec<(u64, String)>,
+    waiting: HashMap<u64, mpsc::Sender<Reply>>,
+}
+
+/// Longer than the game's own ten seconds for a request.
+const WAIT: Duration = Duration::from_secs(15);
+
+impl Web {
+    fn line(&self) -> std::sync::MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn get(&self, url: String) -> Reply {
+        let (send, receive) = mpsc::channel();
+        let token = {
+            let mut line = self.line();
+            line.last += 1;
+            let token = line.last;
+            line.asked.push((token, url));
+            line.waiting.insert(token, send);
+            token
+        };
+        receive.recv_timeout(WAIT).unwrap_or_else(|_| {
+            let mut line = self.line();
+            line.waiting.remove(&token);
+            line.asked.retain(|(t, _)| *t != token);
+            None
+        })
+    }
+
+    /// The requests not sent yet, each with the token its answer comes back under.
+    pub fn take(&self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.line().asked)
+    }
+
+    pub fn answer(&self, token: u64, reply: Reply) {
+        if let Some(to) = self.line().waiting.remove(&token) {
+            let _ = to.send(reply);
+        }
+    }
+
+    /// Answers everything still open with "no answer": leaving a world drops its requests.
+    pub fn hang_up(&self) {
+        let mut line = self.line();
+        line.asked.clear();
+        for (_, to) in line.waiting.drain() {
+            let _ = to.send(None);
+        }
+    }
+}
+
 pub struct Service {
     pub shared: Arc<Mutex<Shared>>,
+    pub web: Arc<Web>,
     wanted: Arc<Mutex<String>>,
     online: Arc<AtomicBool>,
     alive_ms: Arc<AtomicU64>,
@@ -184,8 +252,10 @@ impl Service {
         let alive_ms = Arc::new(AtomicU64::new(0));
         let refetch = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
+        let web = Arc::new(Web::default());
         let service = Service {
             shared: shared.clone(),
+            web: web.clone(),
             wanted: wanted.clone(),
             online: online.clone(),
             alive_ms: alive_ms.clone(),
@@ -204,7 +274,7 @@ impl Service {
                         request = newer;
                     }
                     latest_id = latest_id.max(request.id);
-                    let found = lookup(&request.song, &paths, request.online);
+                    let found = lookup(&request.song, &paths, request.online, &web);
                     let mut s = found_into.lock().unwrap_or_else(|e| e.into_inner());
                     if request.id == latest_id && s.now.as_ref().is_some_and(|n| n.key() == request.song.key()) {
                         s.found = found;
@@ -346,7 +416,7 @@ fn unix_now() -> u64 {
 /// How long a song LRCLIB did not have stays unasked.
 const MISS_SECONDS: u64 = 12 * 3600;
 
-fn lookup(song: &NowPlaying, paths: &Paths, online: bool) -> Found {
+fn lookup(song: &NowPlaying, paths: &Paths, online: bool, web: &Web) -> Found {
     *CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(paths.cache.clone());
     let _ = std::fs::create_dir_all(&paths.lyrics);
     let _ = std::fs::create_dir_all(&paths.cache);
@@ -367,7 +437,7 @@ fn lookup(song: &NowPlaying, paths: &Paths, online: bool) -> Found {
             return Found::NotFound;
         }
     }
-    match fetch(song) {
+    match fetch(song, web) {
         Ok(Some(Fetched::Text(text))) => {
             let _ = std::fs::write(&hit, &text);
             from_text(&text, song.length_ms)
@@ -397,10 +467,31 @@ enum Fetched {
 }
 
 const API: &str = "https://lrclib.net/api";
-const AGENT: &str = "sky-lyrics-horizon-mod/1.0";
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).user_agent(AGENT).build()
+fn encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn address(path: &str, query: &[(&str, &str)]) -> String {
+    let query: Vec<String> = query.iter().map(|(key, value)| format!("{key}={}", encoded(value))).collect();
+    format!("{API}/{path}?{}", query.join("&"))
+}
+
+/// What LRCLIB said: Ok(None) when it has nothing, Err when it did not say.
+fn ask(web: &Web, url: String) -> Result<Option<serde_json::Value>, ()> {
+    match web.get(url) {
+        Some((200, body)) => serde_json::from_slice(&body).map(Some).map_err(|_| ()),
+        Some((status, _)) if (400..500).contains(&status) && status != 429 => Ok(None),
+        _ => Err(()),
+    }
 }
 
 /// "Song (feat. X) - Remastered 2011" as "Song", for a looser search.
@@ -423,39 +514,22 @@ fn pick_text(row: &serde_json::Value) -> Option<Fetched> {
 }
 
 /// Ok(None) when LRCLIB has no such song, Err when it could not be asked.
-fn fetch(song: &NowPlaying) -> Result<Option<Fetched>, ()> {
-    let agent = agent();
-    let mut exact = agent
-        .get(&format!("{API}/get"))
-        .query("artist_name", &song.artist)
-        .query("track_name", &song.title);
+fn fetch(song: &NowPlaying, web: &Web) -> Result<Option<Fetched>, ()> {
+    let mut exact = vec![("artist_name", song.artist.as_str()), ("track_name", song.title.as_str())];
     if !song.album.is_empty() {
-        exact = exact.query("album_name", &song.album);
+        exact.push(("album_name", &song.album));
     }
+    let seconds = (song.length_ms / 1000).to_string();
     if song.length_ms > 0 {
-        exact = exact.query("duration", &(song.length_ms / 1000).to_string());
+        exact.push(("duration", &seconds));
     }
-    match exact.call() {
-        Ok(reply) => {
-            let row = reply.into_string().ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-            if let Some(found) = row.as_ref().and_then(pick_text) {
-                return Ok(Some(found));
-            }
-        }
-        Err(ureq::Error::Status(_, _)) => {}
-        Err(_) => return Err(()),
+    if let Some(found) = ask(web, address("get", &exact))?.as_ref().and_then(pick_text) {
+        return Ok(Some(found));
     }
-    let reply = agent
-        .get(&format!("{API}/search"))
-        .query("artist_name", &song.artist)
-        .query("track_name", &plain_title(&song.title))
-        .call();
-    let rows: serde_json::Value = match reply {
-        Ok(reply) => serde_json::from_str(&reply.into_string().map_err(|_| ())?).map_err(|_| ())?,
-        Err(ureq::Error::Status(_, _)) => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    Ok(best_row(rows.as_array().map_or(&[], Vec::as_slice), song.length_ms).and_then(pick_text))
+    let loose = [("artist_name", song.artist.as_str()), ("track_name", &plain_title(&song.title))];
+    let rows = ask(web, address("search", &loose))?;
+    let rows = rows.as_ref().and_then(serde_json::Value::as_array).map_or(&[][..], Vec::as_slice);
+    Ok(best_row(rows, song.length_ms).and_then(pick_text))
 }
 
 /// Timed lyrics first, then the closest length.
@@ -547,12 +621,12 @@ mod tests {
         std::fs::write(lyrics.join("the band - my song.lrc"), "[00:01.00]mine\n").unwrap();
         let paths = Paths { lyrics, cache: dir.join("cache") };
         let song = NowPlaying { artist: "The Band".into(), title: "My Song".into(), ..Default::default() };
-        let Found::Lyrics(l) = lookup(&song, &paths, false) else {
+        let Found::Lyrics(l) = lookup(&song, &paths, false, &Web::default()) else {
             panic!("no lyrics");
         };
         assert_eq!(l.lines[0].text(), "mine");
         let other = NowPlaying { artist: "X".into(), title: "Y".into(), ..Default::default() };
-        assert_eq!(lookup(&other, &paths, false), Found::NotFound);
+        assert_eq!(lookup(&other, &paths, false, &Web::default()), Found::NotFound);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -563,5 +637,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(best_row(&rows, 200_000).unwrap()["duration"], 201);
+    }
+
+    /// Stands in for the game: answers each request with the next reply.
+    fn replies(web: &Arc<Web>, replies: Vec<Reply>) -> std::thread::JoinHandle<Vec<String>> {
+        let web = web.clone();
+        std::thread::spawn(move || {
+            let mut urls = Vec::new();
+            for reply in replies {
+                let (token, url) = loop {
+                    if let Some(asked) = web.take().pop() {
+                        break asked;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                urls.push(url);
+                web.answer(token, reply);
+            }
+            urls
+        })
+    }
+
+    #[test]
+    fn an_unknown_exact_song_is_searched_for_by_its_plain_title() {
+        let web = Arc::new(Web::default());
+        let found = br#"[{"syncedLyrics":"[00:01.00]hi","duration":200}]"#.to_vec();
+        let game = replies(&web, vec![Some((404, b"{}".to_vec())), Some((200, found))]);
+        let song = NowPlaying {
+            artist: "A & B".into(),
+            title: "S\u{f6}ng (feat. C)".into(),
+            length_ms: 200_400,
+            ..Default::default()
+        };
+        assert!(matches!(fetch(&song, &web), Ok(Some(Fetched::Text(t))) if t == "[00:01.00]hi"));
+        assert_eq!(
+            game.join().unwrap(),
+            [
+                "https://lrclib.net/api/get?artist_name=A%20%26%20B&track_name=S%C3%B6ng%20%28feat.%20C%29&duration=200",
+                "https://lrclib.net/api/search?artist_name=A%20%26%20B&track_name=S%C3%B6ng",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_busy_or_unreachable_server_is_not_remembered_as_a_miss() {
+        let web = Arc::new(Web::default());
+        for reply in [Some((503, Vec::new())), Some((429, Vec::new())), None] {
+            let game = replies(&web, vec![reply]);
+            assert!(fetch(&NowPlaying::default(), &web).is_err());
+            game.join().unwrap();
+        }
     }
 }

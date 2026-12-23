@@ -7,7 +7,9 @@ use crate::config::Config;
 use crate::lrc::{Line, Lyrics, Word};
 use std::borrow::Cow;
 
-const RADIUS: f32 = 100.0;
+/// How far from the camera the letters are laid out. Only directions matter: the
+/// sphere may be drawn at any size.
+pub const RADIUS: f32 = 100.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {

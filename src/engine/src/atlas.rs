@@ -14,6 +14,8 @@ const SPREAD: u32 = 14;
 /// Letters are drawn this much larger, and the field averaged back down.
 const SUPER: u32 = 3;
 const CELL_GAP: u32 = 1;
+/// The widest atlas: room for some 1,600 of the largest letters.
+pub const MAX_SIDE: u32 = 3072;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Glyph {
@@ -304,7 +306,7 @@ pub fn letters(text: &str) -> BTreeSet<char> {
 fn pack(items: &[Bitmap]) -> Option<(u32, Vec<[u32; 2]>)> {
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(items[i].h));
-    'size: for size in [256u32, 512, 1024, 2048, 4096, 8192] {
+    'size: for size in [256u32, 512, 1024, 2048, MAX_SIDE] {
         let mut at = vec![[0u32; 2]; items.len()];
         let (mut x, mut y, mut row) = (0u32, 0u32, 0u32);
         for &i in &order {

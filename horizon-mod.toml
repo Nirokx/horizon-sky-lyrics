@@ -1,0 +1,18 @@
+id = "sky_lyrics"
+name = "Sky Lyrics"
+version = "2.0.0"
+description = "The words of the song you are playing, floating in the sky behind the hills. Runs playerctl to read the song and, unless turned off, sends its artist, title, album and length to lrclib.net to find the lyrics."
+authors = ["Nirokx"]
+license = "MIT"
+homepage = "https://github.com/Nirokx/horizon-sky-lyrics"
+issues = "https://github.com/Nirokx/horizon-sky-lyrics/issues"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
+# The lyric lookup on lrclib.net goes through the game's own HTTP client.
+http = true
