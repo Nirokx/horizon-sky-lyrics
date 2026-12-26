@@ -1,8 +1,31 @@
 # Sky Lyrics
 
-A client mod for [Horizon](https://playhorizon.dev) (Minecraft 26.3) that floats
-the words of the song you are playing in the sky, in real 3D: hills, trees and
-clouds pass in front of them. Written from scratch in Rust.
+Sky Lyrics is a client mod for [Horizon](https://playhorizon.dev) that floats
+the words of the song you are playing in the sky. Hills, trees and clouds pass
+in front of them. Written from scratch in Rust for Windows and Linux.
+
+This version targets
+[Horizon Nightly 2026-12-25](https://github.com/horizon-rust/horizon/commit/0342a42bd8279d6d5ba4b06ef6f3271b797f5667)
+for Minecraft 26.4.1.
+
+## Install
+
+1. Install Sky Lyrics from the Horizon launcher's **Mods** page, or download
+   `sky_lyrics.hmod` from [Releases](https://github.com/Nirokx/horizon-sky-lyrics/releases)
+   and import it there. Use one copy of `sky_lyrics` per instance.
+2. Review the native code prompt and build the enabled mods.
+3. Play a track and enter the Overworld. Press **K** for a preview and
+   check the Music tab to see which player was detected.
+
+On **Windows 10 (1809 or later) and Windows 11**, use a player that appears in
+[Windows media controls](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager).
+The mod reads those sessions directly. No helper program is required.
+
+On **Linux**, install [playerctl](https://github.com/altdesktop/playerctl)
+from your distribution and use a player that reports to MPRIS. Run
+`playerctl -a metadata` to check that your player is visible.
+
+## Controls
 
 - **K** opens the settings. The world stays visible and every change shows live.
 - **J** shows or hides the lyrics.
@@ -10,37 +33,30 @@ clouds pass in front of them. Written from scratch in Rust.
 
 ## What it runs, sends, reads and writes
 
-- **It runs a program.** In a world, while the lyrics are on or its settings are open, it runs
-  `playerctl` once a second to read which song your music player is on: the
-  player's name, whether it is playing, the artist, title, album, length and
-  position. No other program is run.
-- **It sends the song to a website.** When it has no lyrics for a song yet, it
+- **Playback.** While lyrics or settings are visible in a world, the mod polls
+  Windows media sessions or runs `playerctl` on Linux about once a second.
+  It reads player names, playback status, artist, title, album, length and
+  position. On Windows it also uses the playback rate and last timeline update
+  to estimate the current position. It never sends playback commands.
+- **Online lookup is on by default.** When the mod has no lyrics for a song yet, it
   sends that song's **artist, title, album and length** to
-  [lrclib.net](https://lrclib.net), a free lyric database, over HTTPS. As with any
-  website, lrclib.net also sees your IP address. Nothing else is sent, and to no
-  one else. This is on by default: turn off **Look up lyrics online** (Options >
-  Mods > Sky Lyrics, or the Music tab of the K screen) and nothing is sent at all.
-- **It reads** its settings and your lyric and font files (below), and the fonts
-  installed on your system: `/usr/share/fonts`, `/usr/local/share/fonts`,
-  `~/.local/share/fonts` and `~/.fonts`.
+  [lrclib.net](https://lrclib.net) over HTTPS. The service also sees your IP
+  address. To use only local files and cached lyrics, turn off **Look up lyrics
+  online** in **Options → Mods → Sky Lyrics** or **K → Music**. To disable
+  lookups before first play, set `online = false` in `config/sky_lyrics.cfg`.
+- **It reads** its settings, your lyric files and your fonts. On Windows it scans
+  `%SystemRoot%\Fonts` and `%LOCALAPPDATA%\Microsoft\Windows\Fonts`. On Linux it scans
+  `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` and `~/.fonts`.
 - **It writes** its settings to `config/sky_lyrics.cfg`, the lyrics it found to
   `config/sky_lyrics/cache`, and makes the folders `config/sky_lyrics/lyrics` and
   `config/sky_lyrics/fonts` for your own files.
 
-## Install
-
-Horizon's launcher installs it from its Mods page. Or download `sky_lyrics.hmod`
-from this repository's releases and add it there.
-
-It needs [`playerctl`](https://github.com/altdesktop/playerctl) from your
-distribution's packages, so in practice it is for Linux. Without it the settings
-screen says so and no lyrics show.
-
 ## Where the lyrics come from
 
-Any player that reports to the desktop's media controls through MPRIS works:
-Spotify, a browser, mpv and others. If several are open the mod follows the one
-playing, Spotify first. The Music tab can pin one.
+If several players are open, the mod follows an active one and prefers Spotify
+among active players. Pin a player in the Music tab to follow only that app.
+Some apps show a title in desktop controls but omit or rarely update the
+timeline. Accurate lyric sync depends on the position reported by the player.
 
 Lyrics are looked for in this order:
 
@@ -58,7 +74,7 @@ browser may be reporting its position badly: adjust **Timing offset**.
 **Text > Font** lists the fonts on the system that can write text, searchable by
 typing. Put your own `.ttf` or `.otf` files in `config/sky_lyrics/fonts` and they
 appear first the next time the game starts. Letters the chosen font lacks come from
-Noto or DejaVu when installed.
+installed fallback fonts such as Noto, DejaVu or Segoe UI.
 
 Text is laid out left to right with kerning but no shaping, so scripts that need
 joined letters (Arabic, for one) will not join.
@@ -77,7 +93,7 @@ the two main switches.
 | Music | Player, timing offset, online lookup, paused behaviour, lyrics with no timing, a line on the HUD |
 | Styles | Ready-made looks to start from |
 
-Settings, lyrics and fonts from version 1 are kept: the files are the same.
+Version 2.1 keeps the settings, lyrics and font folders used by versions 1 and 2.
 
 ## Limits
 
@@ -97,14 +113,26 @@ check the server's rules first.
 
 ## Build
 
-```
+Use Rust 1.99.1 and [cargo-horizon-mod from the pinned Horizon build](https://github.com/horizon-rust/horizon/tree/0342a42bd8279d6d5ba4b06ef6f3271b797f5667/crates/cargo-horizon-mod).
+For a direct native build on Windows, select the `x86_64-pc-windows-gnu` host
+toolchain to match the [published SDK](https://dl.playhorizon.dev/sdk-0342a42bd8279d6d5ba4b06ef6f3271b797f5667/sdk.json).
+Put MinGW-w64's `bin` directory on your PATH for `dlltool` and `as`. Prefer
+an install path without spaces for MinGW. The Horizon launcher manages its
+own toolchain when you install the mod through the Mods page.
+
+```sh
 cargo horizon-mod build
+cargo horizon-mod fits target/horizon-mod/sky_lyrics.hmod
+cargo horizon-mod check --uses
 cargo test -p sky-lyrics-engine
 ```
 
-The first command makes `target/horizon-mod/sky_lyrics.hmod` and fetches the SDK
-the tests need too. After `cargo test`, `git checkout Cargo.lock` undoes the
-entries Cargo adds for the SDK.
+The build fetches the SDK and creates `target/horizon-mod/sky_lyrics.hmod`.
+Run checks and tests in a disposable copy if you are packaging the mod.
+Cargo adds SDK entries to the root lockfile, but the launcher expects the
+registry-only `Cargo.lock` tracked here. When changing registry dependencies,
+run `horizon-launcher native-lock . --update-lock` and check shared versions
+against the SDK.
 
 - `src/engine`: settings, LRC timing, player and lookup, glyph atlas, layout and
   animation, the settings screen. No game types, and the tests.
@@ -112,14 +140,13 @@ entries Cargo adds for the SDK.
 - `src/lib.rs`: the hooks. The mod uses only Horizon's mod API.
 - `assets/sky_lyrics/shaders/pipeline/letters.wgsl`: draws the letters.
 
-## Tested
+## Check playback
 
-- The unit tests, `cargo horizon-mod build` and `cargo horizon-mod check` for
-  Horizon `c666da0`.
-- The letters' shader, drawn off screen on an NVIDIA RTX 3070 in six of the
-  ready-made styles: it matches version 1's to within 3 of 255 colour steps.
-- In game on Horizon `fe2aeab` (Minecraft 26.4.1): it loads and the words show in the sky. The settings
-  screen and shader packs have not been tried since the move to version 2.
+For a local test, disable **Look up lyrics online** and place a timed file
+named `Artist - Title.lrc` in `config/sky_lyrics/lyrics` using the metadata
+shown in **K → Music**. Start that track. The status should read **Lyrics
+synced**. Seek across a line change and check that the sky follows. **J**
+should hide the lyrics and bring them back without restarting the track.
 
 ## Licence
 

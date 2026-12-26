@@ -1,14 +1,16 @@
-//! What is playing (MPRIS through `playerctl`) and its lyrics (your `.lrc`
+//! What is playing (Windows media sessions or MPRIS) and its lyrics (your `.lrc`
 //! files, the cache, then LRCLIB), each on a background thread. The threads
 //! never open a connection: [`Web`] hands their requests to the game.
 
 use crate::lrc::{self, Lyrics};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+mod windows;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NowPlaying {
@@ -27,8 +29,10 @@ impl NowPlaying {
     }
 }
 
+#[cfg(not(windows))]
 const FORMAT: &str = "{{playerName}}\t{{status}}\t{{artist}}\t{{title}}\t{{album}}\t{{mpris:length}}\t{{position}}";
 
+#[cfg(any(not(windows), test))]
 fn micros_to_ms(text: &str) -> u32 {
     (text.trim().parse::<u64>().unwrap_or(0) / 1000).min(u64::from(u32::MAX)) as u32
 }
@@ -50,8 +54,7 @@ fn tidy(mut np: NowPlaying) -> NowPlaying {
     np
 }
 
-/// Every player's name and the one to follow: the chosen one, or in `auto`
-/// the one playing, Spotify first.
+#[cfg(any(not(windows), test))]
 pub fn choose(output: &str, wanted: &str) -> (Vec<String>, Option<NowPlaying>) {
     let mut all: Vec<NowPlaying> = Vec::new();
     for row in output.lines() {
@@ -69,12 +72,22 @@ pub fn choose(output: &str, wanted: &str) -> (Vec<String>, Option<NowPlaying>) {
             position_ms: micros_to_ms(f[6]),
         });
     }
-    let names: Vec<String> = all.iter().map(|p| p.player.clone()).collect();
+    select(&all, wanted)
+}
+
+/// In auto mode prefer an active player, with Spotify first among equals.
+fn select(all: &[NowPlaying], wanted: &str) -> (Vec<String>, Option<NowPlaying>) {
+    let mut names = Vec::new();
+    for p in all {
+        if !names.contains(&p.player) {
+            names.push(p.player.clone());
+        }
+    }
     let usable = |p: &&NowPlaying| !p.title.is_empty();
     let chosen = if wanted != "auto" {
-        all.iter().filter(usable).find(|p| p.player == wanted)
+        all.iter().filter(usable).filter(|p| p.player == wanted).min_by_key(|p| !p.playing)
     } else {
-        let spotify = |p: &&NowPlaying| p.player.starts_with("spotify");
+        let spotify = |p: &&NowPlaying| p.player.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("spotify"));
         all.iter()
             .filter(usable)
             .filter(|p| p.playing)
@@ -157,7 +170,7 @@ pub struct Shared {
     pub now: Option<NowPlaying>,
     pub players: Vec<String>,
     pub found: Found,
-    pub no_playerctl: bool,
+    pub player_error: Option<&'static str>,
     /// When `now` was last read from the player.
     pub polled: Option<Instant>,
     /// Bumped whenever `found` changes.
@@ -245,10 +258,10 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn start(paths: Paths) -> Service {
+    pub fn start(paths: Paths, player: &str, allow_online: bool) -> Service {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let wanted = Arc::new(Mutex::new("auto".to_owned()));
-        let online = Arc::new(AtomicBool::new(true));
+        let wanted = Arc::new(Mutex::new(player.to_owned()));
+        let online = Arc::new(AtomicBool::new(allow_online));
         let alive_ms = Arc::new(AtomicU64::new(0));
         let refetch = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
@@ -323,21 +336,27 @@ fn poll_loop(
 ) {
     let mut id = 0u64;
     let mut current = String::new();
+    #[cfg(windows)]
+    let mut sessions = windows::Sessions::default();
     loop {
         let idle = started.elapsed().as_millis() as u64 > alive_ms.load(Ordering::Relaxed) + 3000;
         if idle {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
-        let run = Command::new("playerctl").args(["-a", "metadata", "--format", FORMAT]).output();
-        let polled = Instant::now();
         let want = wanted.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let (names, now, missing) = match run {
-            Ok(out) => {
-                let (names, now) = choose(&String::from_utf8_lossy(&out.stdout), &want);
-                (names, now, false)
-            }
-            Err(_) => (Vec::new(), None, true),
+        #[cfg(windows)]
+        let result = sessions.poll(&want).map_err(|_| "Windows media sessions unavailable");
+        #[cfg(not(windows))]
+        let result = std::process::Command::new("playerctl")
+            .args(["-a", "metadata", "--format", FORMAT])
+            .output()
+            .map(|out| choose(&String::from_utf8_lossy(&out.stdout), &want))
+            .map_err(|_| "Could not run playerctl");
+        let polled = Instant::now();
+        let (names, now, error) = match result {
+            Ok((names, now)) => (names, now, None),
+            Err(msg) => (Vec::new(), None, Some(msg)),
         };
         let key = now.as_ref().map(NowPlaying::key).unwrap_or_default();
         let again = refetch.swap(false, Ordering::Relaxed);
@@ -361,7 +380,7 @@ fn poll_loop(
             let mut s = shared.lock().unwrap_or_else(|e| e.into_inner());
             s.now = now;
             s.players = names;
-            s.no_playerctl = missing;
+            s.player_error = error;
             s.polled = Some(polled);
         }
         std::thread::sleep(Duration::from_millis(1000));
@@ -560,6 +579,17 @@ mod tests {
         assert_eq!((now.length_ms, now.position_ms), (200_000, 5_000));
         let paused = row("spotify", "Paused", "B", "App song") + &row("firefox", "Playing", "A", "Web song");
         assert_eq!(choose(&paused, "auto").1.unwrap().title, "Web song");
+    }
+
+    #[test]
+    fn multiple_sessions_for_one_player_prefer_the_playing_tab() {
+        let out = row("firefox", "Paused", "A", "Old tab")
+            + &row("Spotify", "Playing", "B", "Other")
+            + &row("firefox", "Playing", "C", "Live tab");
+        let (names, now) = choose(&out, "firefox");
+        assert_eq!(names, ["firefox", "Spotify"]);
+        assert_eq!(now.unwrap().title, "Live tab");
+        assert_eq!(choose(&out, "auto").1.unwrap().title, "Other");
     }
 
     #[test]

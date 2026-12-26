@@ -31,9 +31,8 @@ struct Built {
 
 /// Builds atlases off the game's thread, keeping loaded fonts.
 fn atlas_worker(own: &Path, jobs: mpsc::Receiver<AtlasJob>, done: &Mutex<Option<Built>>, list: Arc<Mutex<Arc<Vec<FontFile>>>>) {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     let _ = std::fs::create_dir_all(own);
-    let found = Arc::new(atlas::scan(own, home.as_deref()));
+    let found = Arc::new(atlas::scan(own));
     // The list shows only fonts that can write text; missing letters may
     // still come from any of them.
     let all = found.clone();
@@ -105,7 +104,7 @@ pub struct State {
     now_playing: Option<NowPlaying>,
     found: Found,
     players: Vec<String>,
-    no_playerctl: bool,
+    player_error: Option<&'static str>,
     sample: Lyrics,
     atlas: Atlas,
     /// The atlas's texels until the renderer has them.
@@ -142,7 +141,7 @@ impl Default for State {
             now_playing: None,
             found: Found::Nothing,
             players: Vec::new(),
-            no_playerctl: false,
+            player_error: None,
             sample: scene::sample(),
             atlas: Atlas::empty(),
             field: None,
@@ -270,7 +269,8 @@ impl State {
                 .spawn(move || atlas_worker(&own, receive, &done, list));
         }
         if self.service.is_none() {
-            self.service = Some(Service::start(Paths { lyrics: dir.join("lyrics"), cache: dir.join("cache") }));
+            let paths = Paths { lyrics: dir.join("lyrics"), cache: dir.join("cache") };
+            self.service = Some(Service::start(paths, &self.cfg.player, self.cfg.online));
         }
     }
 
@@ -286,7 +286,7 @@ impl State {
                 self.polled = shared.polled;
                 self.now_playing.clone_from(&shared.now);
                 self.players.clone_from(&shared.players);
-                self.no_playerctl = shared.no_playerctl;
+                self.player_error = shared.player_error;
             }
             if self.found_generation != Some(shared.generation) {
                 self.found_generation = Some(shared.generation);
@@ -424,11 +424,7 @@ impl State {
     }
 
     fn status(&self) -> String {
-        if self.no_playerctl {
-            "playerctl is not installed".to_owned()
-        } else {
-            self.found.describe().to_owned()
-        }
+        self.player_error.unwrap_or_else(|| self.found.describe()).to_owned()
     }
 
     fn song(&self) -> String {
