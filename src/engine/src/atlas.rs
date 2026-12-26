@@ -92,17 +92,29 @@ fn collect(dir: &Path, out: &mut Vec<FontFile>, depth: u32) {
 }
 
 /// Fonts you added first, then the system's, by name.
-pub fn scan(own: &Path, home: Option<&Path>) -> Vec<FontFile> {
+pub fn scan(own: &Path) -> Vec<FontFile> {
     let mut mine = Vec::new();
     collect(own, &mut mine, 0);
     mine.sort_by_key(|f| f.name.to_lowercase());
     let mut system = Vec::new();
-    if let Some(home) = home {
-        collect(&home.join(".local/share/fonts"), &mut system, 0);
-        collect(&home.join(".fonts"), &mut system, 0);
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            collect(&Path::new(&local).join("Microsoft/Windows/Fonts"), &mut system, 0);
+        }
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            collect(&Path::new(&root).join("Fonts"), &mut system, 0);
+        }
     }
-    collect(Path::new("/usr/share/fonts"), &mut system, 0);
-    collect(Path::new("/usr/local/share/fonts"), &mut system, 0);
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            collect(&Path::new(&home).join(".local/share/fonts"), &mut system, 0);
+            collect(&Path::new(&home).join(".fonts"), &mut system, 0);
+        }
+        collect(Path::new("/usr/share/fonts"), &mut system, 0);
+        collect(Path::new("/usr/local/share/fonts"), &mut system, 0);
+    }
     system.sort_by_key(|f| f.name.to_lowercase());
     system.dedup_by(|a, b| a.path == b.path);
     mine.extend(system);
@@ -120,7 +132,7 @@ pub fn usable(path: &Path) -> bool {
     full && font.outline_glyph(font.glyph_id('a').with_scale(64.0)).is_some()
 }
 
-const WANTED: [&str; 10] = [
+const WANTED: &[&str] = &[
     "Poppins-SemiBold",
     "Poppins-Medium",
     "Montserrat-SemiBold",
@@ -131,8 +143,11 @@ const WANTED: [&str; 10] = [
     "DejaVuSans-Bold",
     "LiberationSans-Bold",
     "NotoSans-Regular",
+    "seguisb",
+    "segoeui",
+    "arial",
 ];
-const FALLBACKS: [&str; 7] = [
+const FALLBACKS: &[&str] = &[
     "NotoSans-Regular",
     "NotoSansCJK-Regular",
     "NotoSansCJK-VF",
@@ -140,11 +155,16 @@ const FALLBACKS: [&str; 7] = [
     "NotoSansHebrew-Regular",
     "NotoSansDevanagari-Regular",
     "DejaVuSans",
+    "segoeui",
+    "msyh",
+    "YuGothM",
+    "malgun",
+    "seguisym",
 ];
 
 /// The font files to use, the chosen one first and those for missing letters after.
 pub fn resolve(chosen: &str, fonts: &[FontFile]) -> Vec<PathBuf> {
-    let named = |name: &str| fonts.iter().find(|f| f.name == name).map(|f| f.path.clone());
+    let named = |name: &str| fonts.iter().find(|f| f.name.eq_ignore_ascii_case(name)).map(|f| f.path.clone());
     let primary = Some(chosen)
         .filter(|c| !c.is_empty())
         .and_then(|c| {
@@ -366,7 +386,7 @@ mod tests {
     use super::*;
 
     fn system_font() -> Option<FontArc> {
-        let fonts = scan(Path::new("/nonexistent"), None);
+        let fonts = scan(Path::new("/nonexistent"));
         resolve("", &fonts).first().and_then(|p| load_font(p))
     }
 

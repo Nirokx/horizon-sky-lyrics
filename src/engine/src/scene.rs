@@ -621,7 +621,7 @@ mod tests {
     use std::path::Path;
 
     fn font_atlas(text: &str) -> Option<Atlas> {
-        let fonts = atlas::scan(Path::new("/nonexistent"), None);
+        let fonts = atlas::scan(Path::new("/nonexistent"));
         let font = atlas::resolve("", &fonts).first().and_then(|p| atlas::load_font(p))?;
         Some(atlas::build(vec![font], &atlas::letters(text)))
     }
